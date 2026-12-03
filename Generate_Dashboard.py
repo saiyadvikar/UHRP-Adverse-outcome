@@ -1320,10 +1320,12 @@ if os.path.exists(html_path):
             n_tot = json_payload["summary"]["total_cases"]
             n_kh = json_payload["summary"]["khargone_cases"]
             n_out = json_payload["summary"]["out_of_district_cases"]
+            n_mat = json_payload["summary"]["maternal_deaths"]
             html_content = re.sub(r"Showing all \d+ adverse cases", f"Showing all {n_tot} adverse cases", html_content)
             html_content = re.sub(r'(id="kpi-total">)\d+(</div>)', rf'\g<1>{n_tot}\g<2>', html_content)
             html_content = re.sub(r'(id="kpi-khargone">)\d+(</div>)', rf'\g<1>{n_kh}\g<2>', html_content)
             html_content = re.sub(r'(id="kpi-out">)\d+(</div>)', rf'\g<1>{n_out}\g<2>', html_content)
+            html_content = re.sub(r'(id="kpi-maternal-death">)\d+(</div>)', rf'\g<1>{n_mat}\g<2>', html_content)
             html_content = re.sub(r'(id="linelist-counter"[^>]*>\s*)\d+\s+Patients(\s*</span>)', rf'\g<1>{n_tot} Patients\g<2>', html_content)
             
             with open(html_path, "w", encoding="utf-8") as f:

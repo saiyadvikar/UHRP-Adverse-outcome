@@ -205,8 +205,8 @@
     <!-- ================= 1. OVERVIEW & GAPS ================= -->
     <div id="tab-overview" class="tab-content space-y-4">
       
-      <!-- Dynamic 7 KPI Cards (Placed under Overview & Gaps section above Monthly Admission Trend) -->
-      <div class="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2.5 sm:gap-3 text-center">
+      <!-- Dynamic 8 KPI Cards (Placed under Overview & Gaps section above Monthly Admission Trend) -->
+      <div class="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-2.5 sm:gap-3 text-center">
         <div class="bg-white p-3 rounded-xl border border-slate-200 shadow-sm">
           <div class="text-[11px] text-slate-500 font-semibold uppercase tracking-wider">Total Cases</div>
           <div class="text-xl font-extrabold text-slate-900 mt-0.5" id="kpi-total">104</div>
@@ -238,9 +238,14 @@
           <div class="text-[10px] text-slate-500" id="kpi-scd-sub">SCD Complications</div>
         </div>
         <div class="bg-white p-3 rounded-xl border border-slate-200 shadow-sm">
+          <div class="text-[11px] text-slate-500 font-semibold uppercase tracking-wider">Maternal Death</div>
+          <div class="text-xl font-extrabold text-rose-800 mt-0.5" id="kpi-maternal-death">3</div>
+          <div class="text-[10px] text-slate-500" id="kpi-maternal-death-sub">Maternal Mortality</div>
+        </div>
+        <div class="bg-white p-3 rounded-xl border border-slate-200 shadow-sm">
           <div class="text-[11px] text-slate-500 font-semibold uppercase tracking-wider">Perinatal Loss</div>
-          <div class="text-xl font-extrabold text-red-700 mt-0.5" id="kpi-loss">10</div>
-          <div class="text-[10px] text-slate-500" id="kpi-loss-sub">6 IUFD / 4 Neo Deaths</div>
+          <div class="text-xl font-extrabold text-red-700 mt-0.5" id="kpi-loss">20</div>
+          <div class="text-[10px] text-slate-500" id="kpi-loss-sub">14 IUFD / 6 Early Neo Deaths</div>
         </div>
       </div>
 
@@ -329,7 +334,7 @@
                 <th class="px-3 py-3 text-center">Sickle cell crisis</th>
                 <th class="px-3 py-3 text-center">Stillbirths</th>
                 <th class="px-3 py-3 text-center">SNCU transfer</th>
-                <th class="px-3 py-3 text-center">Neo Deaths</th>
+                <th class="px-3 py-3 text-center">Early Neo Deaths</th>
               </tr>
             </thead>
             <tbody id="block-scorecard-body" class="divide-y divide-slate-100 text-slate-700">
@@ -11699,7 +11704,7 @@
       applyGlobalFilters();
     }
 
-    // Dynamically update the 7 KPI cards
+    // Dynamically update the 8 KPI cards
     function updateKPICards(cases) {
       const total = cases.length;
       const khargone = cases.filter(c => c.is_khargone_district).length;
@@ -11709,6 +11714,7 @@
       const eclamp = cases.filter(c => c.clinical_category.includes('Eclampsia')).length;
       const anemia = cases.filter(c => c.clinical_category.includes('Severe Anemia')).length;
       const scd = cases.filter(c => c.clinical_category.includes('Sickle') || c.clinical_category.includes('SCD')).length;
+      const maternalDeaths = cases.filter(c => c.mother_status_norm === 'Maternal Death').length;
       const stillbirth = cases.filter(c => c.baby_status_norm === 'Stillbirth / IUFD').length;
       const neoDeath = cases.filter(c => c.baby_status_norm === 'Early Neonatal Death').length;
       const loss = stillbirth + neoDeath;
@@ -11721,8 +11727,10 @@
       document.getElementById('kpi-anemia').innerText = anemia;
       const elScd = document.getElementById('kpi-scd');
       if (elScd) elScd.innerText = scd;
+      const elMat = document.getElementById('kpi-maternal-death');
+      if (elMat) elMat.innerText = maternalDeaths;
       document.getElementById('kpi-loss').innerText = loss;
-      document.getElementById('kpi-loss-sub').innerText = `${stillbirth} IUFD / ${neoDeath} Neo Deaths`;
+      document.getElementById('kpi-loss-sub').innerText = `${stillbirth} IUFD / ${neoDeath} Early Neo Deaths`;
 
       document.getElementById('filter-status-badge').innerText = `Showing ${total} of ${DATA.cases.length} adverse cases`;
       const ctr = document.getElementById('linelist-counter');
@@ -11867,7 +11875,7 @@
         if (c.baby_status_norm === 'Stillbirth / IUFD') {
           outcomeBadge = '<span class="px-2 py-0.5 rounded text-[11px] badge-stillbirth font-bold">Stillbirth (IUFD)</span>';
         } else if (c.baby_status_norm === 'Early Neonatal Death') {
-          outcomeBadge = '<span class="px-2 py-0.5 rounded text-[11px] badge-death font-bold">Neonatal Death</span>';
+          outcomeBadge = '<span class="px-2 py-0.5 rounded text-[11px] badge-death font-bold">Early Neonatal Death</span>';
         }
 
         let sncuBadge = c.is_sncu_admission ? '<span class="px-1.5 py-0.5 rounded text-[10px] badge-sncu font-semibold ml-1">SNCU</span>' : '';
@@ -12032,7 +12040,7 @@
             if (c.baby_status_norm === 'Stillbirth / IUFD') {
               outcomeBadge = '<span class="px-2 py-0.5 rounded text-[11px] badge-stillbirth font-bold">Stillbirth (IUFD)</span>';
             } else if (c.baby_status_norm === 'Early Neonatal Death') {
-              outcomeBadge = '<span class="px-2 py-0.5 rounded text-[11px] badge-death font-bold">Neonatal Death</span>';
+              outcomeBadge = '<span class="px-2 py-0.5 rounded text-[11px] badge-death font-bold">Early Neonatal Death</span>';
             }
             let sncuBadge = c.is_sncu_admission ? '<span class="px-1.5 py-0.5 rounded text-[10px] badge-sncu font-semibold ml-1">SNCU</span>' : '';
 

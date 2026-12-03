@@ -13,7 +13,7 @@ Excel Reports/
 
 BLOCK SCORECARD COLUMNS (A-K)
   A Block | B Total Cases | C Eclampsia | D Preeclampsia | E Anemia (Severe)
-  F Sickle cell crisis | G Stillbirth / IUFD | H Neonatal Death
+  F Sickle cell crisis | G Stillbirth / IUFD | H Early Neonatal Death
   I Maternal Death | J SNCU transfer | K HRP Flagged
 
 PATIENT LINELIST COLUMNS (A-P)
@@ -78,14 +78,14 @@ SC_FILLS = {
     "Maternal Death":    (mkfill("F4CCCC"), mkfont("7B0000", bold=True)),
     "SNCU transfer":     (mkfill("FCE4D6"), mkfont("843C0C", bold=True)),
     "Stillbirth / IUFD":(mkfill("FCE4D6"),  mkfont("C00000", bold=True)),
-    "Neonatal Death":    (mkfill("F4CCCC"), mkfont("880000", bold=True)),
+    "Early Neonatal Death": (mkfill("F4CCCC"), mkfont("880000", bold=True)),
     "HRP Flagged":       (mkfill("D6E4F0"), mkfont("154360", bold=True)),
 }
 
 # Block Scorecard headers — 11 columns A-K
 SC_HEADERS = [
     "Block", "Total Cases", "Eclampsia", "Preeclampsia", "Anemia (Severe)",
-    "Sickle cell crisis", "Stillbirth / IUFD", "Neonatal Death",
+    "Sickle cell crisis", "Stillbirth / IUFD", "Early Neonatal Death",
     "Maternal Death", "SNCU transfer", "HRP Flagged"
 ]
 
