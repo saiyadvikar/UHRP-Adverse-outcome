@@ -34,19 +34,70 @@ BASE = os.path.dirname(os.path.abspath(__file__))
 # ─────────────────────────────────────────────────────────────
 # 0. HELPER UTILITIES
 # ─────────────────────────────────────────────────────────────
-def clean_val(v):
-    if pd.isna(v): return ""
-    s = str(v).strip().replace(".0", "")
-    if s.lower() in ["nan", "none", "null", "direct entry", "na"]: return ""
+def clean_val(val, default=""):
+    if val is None or pd.isna(val):
+        return default
+    s = str(val).strip()
+    s = re.sub(r"\.0$", "", s)
+    if s.lower() in ["", "nan", "none", "null", "nat", "direct entry", "register at subcenter", "no facility found", "na"]:
+        return default
     return s
 
 def clean_phone(val):
     if pd.isna(val): return ""
-    s = str(val).strip().replace(".0", "")
+    s = re.sub(r"\.0$", "", str(val).strip())
     digits = re.sub(r"\D", "", s)
     if len(digits) >= 10:
         return digits[-10:]
     return digits if digits else ""
+
+def parse_date_safe(val):
+    if val is None or pd.isna(val):
+        return None
+    s = str(val).strip()
+    if s.lower() in ["", "nan", "none", "nat", "null", "-"]:
+        return None
+    try:
+        # Handle ISO YYYY-MM-DD unambiguously without dayfirst inversion
+        if re.match(r"^\d{4}-\d{2}-\d{2}", s):
+            return pd.to_datetime(s, yearfirst=True)
+        return pd.to_datetime(s, dayfirst=True)
+    except Exception:
+        return None
+
+def format_date_safe(val, default="-"):
+    dt = parse_date_safe(val)
+    if dt is not None:
+        return dt.strftime("%d-%m-%Y")
+    s = clean_val(val, "")
+    return s if s else default
+
+def get_col_val(row, *candidates):
+    if not row:
+        return None
+    for cand in candidates:
+        if cand in row:
+            return row.get(cand)
+    norm_targets = {re.sub(r"\s+", " ", c).strip().lower() for c in candidates}
+    for k, v in row.items():
+        if re.sub(r"\s+", " ", str(k)).strip().lower() in norm_targets:
+            return v
+    return None
+
+def is_name_compatible(adv_name, reg_name, adv_mp="", reg_mp=""):
+    if adv_mp and reg_mp:
+        a_dig = re.sub(r"\D", "", str(adv_mp))
+        r_dig = re.sub(r"\D", "", str(reg_mp))
+        if len(a_dig) >= 8 and len(r_dig) >= 8 and a_dig[-6:] == r_dig[-6:]:
+            return True
+    a_toks = [t for t in re.split(r"[^a-z]+", str(adv_name).lower()) if len(t) >= 3 and t not in {"bai", "smt", "kumari", "devi"}]
+    r_toks = [t for t in re.split(r"[^a-z]+", str(reg_name).lower()) if len(t) >= 3 and t not in {"bai", "smt", "kumari", "devi"}]
+    if not a_toks or not r_toks:
+        return False
+    a_first, r_first = a_toks[0], r_toks[0]
+    if a_first == r_first or a_first[:4] == r_first[:4]:
+        return True
+    return any(t in r_toks for t in a_toks)
 
 def norm_str(s):
     if not s or pd.isna(s): return ""
@@ -71,11 +122,64 @@ def clean_village(v):
     return s
 
 def find_file(patterns):
+    all_matches = []
     for pat in patterns:
-        matches = glob.glob(os.path.join(BASE, pat))
-        if matches:
-            return matches[0]
+        all_matches.extend(glob.glob(os.path.join(BASE, pat)))
+    if all_matches:
+        unique_matches = list(dict.fromkeys(all_matches))
+        unique_matches.sort(key=os.path.getmtime, reverse=True)
+        return unique_matches[0]
     return None
+
+def inspect_anmol_report(filepath, default_skiprows):
+    """Detect header row and report metadata (e.g., EDD based vs LMP based) safely."""
+    import openpyxl
+    header_row_idx = default_skiprows
+    report_meta = {}
+    try:
+        wb = openpyxl.load_workbook(filepath, read_only=True, data_only=True)
+        ws = wb[wb.sheetnames[0]]
+        for i, row in enumerate(ws.iter_rows(values_only=True)):
+            if i > 20:
+                break
+            vals = [str(v).strip() for v in row if v is not None and str(v).strip() != ""]
+            if len(vals) >= 2 and vals[0].rstrip(":").strip().lower() in {
+                "report", "report generated on", "report type", "from date", "to date", "generated date"
+            }:
+                report_meta[vals[0].rstrip(":").strip()] = vals[1]
+            lower_vals = [v.lower() for v in vals]
+            if any(v in {"s.no", "sno", "sr no", "sr.no"} for v in lower_vals) and "mp id" in lower_vals:
+                header_row_idx = i
+                break
+        wb.close()
+    except Exception:
+        pass
+    return header_row_idx, report_meta
+
+def read_anmol_report(filepath, default_skiprows):
+    skiprows, meta = inspect_anmol_report(filepath, default_skiprows)
+    df = pd.read_excel(
+        filepath,
+        skiprows=skiprows,
+        dtype={"MP ID": str, "Mobile Number": str, "Alternate Mobile Number": str}
+    )
+    # Strip trailing tabs/newlines/spaces while guaranteeing unique column names
+    seen_cols = {}
+    cleaned_cols = []
+    for c in df.columns:
+        col_clean = re.sub(r"[\t\r\n]+", " ", str(c)).strip()
+        if col_clean in seen_cols:
+            seen_cols[col_clean] += 1
+            col_clean = f"{col_clean}__dup{seen_cols[col_clean]}"
+        else:
+            seen_cols[col_clean] = 0
+        cleaned_cols.append(col_clean)
+    df.columns = cleaned_cols
+    # Drop blank/footer rows without MP ID or Name
+    if "MP ID" in df.columns and "Name of Pregnant Woman" in df.columns:
+        valid_mask = df["MP ID"].notna() | df["Name of Pregnant Woman"].notna()
+        df = df[valid_mask].copy()
+    return df, meta, skiprows
 
 # ─────────────────────────────────────────────────────────────
 # 1. LOAD & NORMALIZE ADVERSE OUTCOME LINELIST
@@ -127,53 +231,18 @@ df_adv = df_raw.rename(columns=col_map).copy()
 pname_col = "Patient Name" if "Patient Name" in df_adv.columns else df_adv.columns[3]
 df_adv = df_adv[df_adv[pname_col].fillna("").astype(str).str.strip().ne("")].copy()
 
-# Filter out ONLY uncomplicated mild pre-eclampsia cases (User rule: retain severe preeclampsia, eclampsia, post partum eclampsia, severe anemia, SCD crisis, and any case where adverse outcome occurred such as SNCU admission, perinatal loss, or maternal complication)
-def is_uncomplicated_plain_pe(row):
-    d = str(row.get("Diagnosis", "")).lower()
-    if any(k in d for k in ["scd", "sickle", "hbss", "anemia", "anaemia", "convulsion", "seizure", "fit", "status"]):
-        return False
-    if "severe" in d:
-        return False
-    is_preeclamp = "preeclampsia" in d or "pre eclampsia" in d or "pre-eclampsia" in d or "pih" in d
-    clean_d = re.sub(r"\bpre[\s-]?eclampsia\b", "", d).strip()
-    clean_d = re.sub(r"\bpih\b", "", clean_d).strip()
-    if "eclampsia" in clean_d:
-        return False
-    if not is_preeclamp:
-        return False
-
-    b_raw = str(row.get("Baby status", row.get("Baby Birth status ", ""))).lower()
-    sncu_raw = str(row.get("Transfer of baby to sncu reason", row.get("Transfer of baby to sncu reason ", ""))).lower()
-    m_raw = str(row.get("Mother status", "")).lower()
-    neo_raw = str(row.get("Neonatal Death", "")).lower()
-
-    has_perinatal_loss = any(k in b_raw for k in ["iud", "iufd", "stillbirth", "msb", "fsb", "died", "death"]) or any(k in neo_raw for k in ["yes", "died", "death", "expired"])
-    has_sncu = any(k in sncu_raw for k in ["yes", "shift", "lbw", "gasping", "msl", "transfer", "obs", "distress"]) or "sncu" in b_raw
-    has_maternal_adverse = any(k in m_raw for k in ["died", "death", "refer", "indore"])
-
-    if has_perinatal_loss or has_sncu or has_maternal_adverse:
-        return False
-
-    return True
-
-pe_mask = df_adv.apply(is_uncomplicated_plain_pe, axis=1)
-filtered_pe_count = int(pe_mask.sum())
-df_adv = df_adv[~pe_mask].copy()
+# Retain all valid adverse outcome cases from the linelist (no mild pre-eclampsia exclusion)
 df_adv["Sr No"] = range(1, len(df_adv) + 1)
-print(f"  Filtered out {filtered_pe_count} uncomplicated mild pre-eclampsia cases (retained {len(df_adv)} severe & critical adverse cases).")
+print(f"  Retained all {len(df_adv)} adverse outcome cases from linelist.")
 
 df_adv["mp_clean"] = df_adv.get("MPID", pd.Series([""] * len(df_adv))).apply(clean_val)
 df_adv["mob_clean"] = df_adv.get("mob num", pd.Series([""] * len(df_adv))).apply(clean_phone)
 
 # Parse Admission Date & Month
 def parse_adm_dates(row):
-    d = row.get("Admission date")
-    if pd.notna(d) and str(d).strip() not in ["", "NaT", "nan"]:
-        try:
-            dt = pd.to_datetime(d)
-            return dt.strftime("%Y-%m-%d"), dt.strftime("%B %Y")
-        except Exception:
-            pass
+    dt = parse_date_safe(row.get("Admission date"))
+    if dt is not None:
+        return dt.strftime("%Y-%m-%d"), dt.strftime("%B %Y")
     return "2026-08-01", "August 2026"
 
 df_adv[["adm_date", "adm_month"]] = df_adv.apply(parse_adm_dates, axis=1, result_type="expand")
@@ -497,50 +566,71 @@ for k, val in cho_by_sc.items():
 # ─────────────────────────────────────────────────────────────
 # 3. LOAD OR BUILD FULL ANC & HRP REGISTRY CACHES
 # ─────────────────────────────────────────────────────────────
+SCHEMA_VERSION = 3
 anc_file = find_file(["Data/ANC_Line_list*.xlsx", "ANC_Line_list*.xlsx"])
 hrp_file = find_file(["Data/HRP_Line_List*.xlsx", "HRP_Line_List*.xlsx"])
 lookup_cache_path = os.path.join(BASE, "registry_lookups.pkl")
 
+def build_registry_indexes(df, label):
+    df["MPID_clean"] = df["MP ID"].apply(clean_val) if "MP ID" in df.columns else ""
+    df["Mobile_clean"] = df["Mobile Number"].apply(clean_phone) if "Mobile Number" in df.columns else ""
+    df["AltMobile_clean"] = df["Alternate Mobile Number"].apply(clean_phone) if "Alternate Mobile Number" in df.columns else ""
+    by_mp = df[df["MPID_clean"] != ""].drop_duplicates(subset=["MPID_clean"]).set_index("MPID_clean").to_dict(orient="index")
+    by_mob = df[df["Mobile_clean"] != ""].drop_duplicates(subset=["Mobile_clean"]).set_index("Mobile_clean").to_dict(orient="index")
+    by_alt_mob = df[df["AltMobile_clean"] != ""].drop_duplicates(subset=["AltMobile_clean"]).set_index("AltMobile_clean").to_dict(orient="index")
+    return by_mp, by_mob, by_alt_mob
+
 rebuild_cache = False
+lookups = None
 if not os.path.exists(lookup_cache_path):
     rebuild_cache = True
 else:
     cache_mtime = os.path.getmtime(lookup_cache_path)
     if anc_file and os.path.getmtime(anc_file) > cache_mtime: rebuild_cache = True
     if hrp_file and os.path.getmtime(hrp_file) > cache_mtime: rebuild_cache = True
+    if not rebuild_cache:
+        try:
+            with open(lookup_cache_path, "rb") as f:
+                lookups = pickle.load(f)
+            if lookups.get("schema_version") != SCHEMA_VERSION:
+                rebuild_cache = True
+        except Exception:
+            rebuild_cache = True
 
 if rebuild_cache and anc_file and hrp_file:
     print("\n[3/5] Building fast registry lookups from full ANC & HRP files (one-time index)...")
     t0 = time.time()
-    df_anc_full = pd.read_excel(anc_file, skiprows=8)
-    df_anc_full["MPID_clean"] = df_anc_full["MP ID"].apply(clean_val)
-    df_anc_full["Mobile_clean"] = df_anc_full["Mobile Number"].apply(clean_phone)
-    anc_by_mp = df_anc_full[df_anc_full["MPID_clean"] != ""].drop_duplicates(subset=["MPID_clean"]).set_index("MPID_clean").to_dict(orient="index")
-    anc_by_mob = df_anc_full[df_anc_full["Mobile_clean"] != ""].drop_duplicates(subset=["Mobile_clean"]).set_index("Mobile_clean").to_dict(orient="index")
+    df_anc_full, anc_meta, anc_skip = read_anmol_report(anc_file, default_skiprows=8)
+    print(f"  ANC file: {os.path.basename(anc_file)} | Header row: {anc_skip+1} | Mode: {anc_meta.get('Report Generated on', 'Standard')} ({anc_meta.get('From Date', '?')} to {anc_meta.get('To Date', '?')})")
+    anc_by_mp, anc_by_mob, anc_by_alt_mob = build_registry_indexes(df_anc_full, "ANC")
 
-    df_hrp_full = pd.read_excel(hrp_file, skiprows=7)
-    df_hrp_full["MPID_clean"] = df_hrp_full["MP ID"].apply(clean_val)
-    df_hrp_full["Mobile_clean"] = df_hrp_full["Mobile Number"].apply(clean_phone)
-    hrp_by_mp = df_hrp_full[df_hrp_full["MPID_clean"] != ""].drop_duplicates(subset=["MPID_clean"]).set_index("MPID_clean").to_dict(orient="index")
-    hrp_by_mob = df_hrp_full[df_hrp_full["Mobile_clean"] != ""].drop_duplicates(subset=["Mobile_clean"]).set_index("Mobile_clean").to_dict(orient="index")
+    df_hrp_full, hrp_meta, hrp_skip = read_anmol_report(hrp_file, default_skiprows=7)
+    print(f"  HRP file: {os.path.basename(hrp_file)} | Header row: {hrp_skip+1} | Mode: {hrp_meta.get('Report Generated on', 'Standard')} ({hrp_meta.get('From Date', '?')} to {hrp_meta.get('To Date', '?')})")
+    hrp_by_mp, hrp_by_mob, hrp_by_alt_mob = build_registry_indexes(df_hrp_full, "HRP")
 
     with open(lookup_cache_path, "wb") as f:
         pickle.dump({
-            "anc_by_mp": anc_by_mp, "anc_by_mob": anc_by_mob,
-            "hrp_by_mp": hrp_by_mp, "hrp_by_mob": hrp_by_mob
+            "schema_version": SCHEMA_VERSION,
+            "anc_meta": anc_meta, "hrp_meta": hrp_meta,
+            "anc_by_mp": anc_by_mp, "anc_by_mob": anc_by_mob, "anc_by_alt_mob": anc_by_alt_mob,
+            "hrp_by_mp": hrp_by_mp, "hrp_by_mob": hrp_by_mob, "hrp_by_alt_mob": hrp_by_alt_mob,
         }, f)
     print(f"  Indexed & cached in {time.time()-t0:.2f}s ({len(anc_by_mp)} ANC, {len(hrp_by_mp)} HRP).")
 elif os.path.exists(lookup_cache_path):
     print("\n[3/5] Loading pre-indexed ANC & HRP registry lookups (instant cache)...")
-    with open(lookup_cache_path, "rb") as f:
-        lookups = pickle.load(f)
+    if lookups is None:
+        with open(lookup_cache_path, "rb") as f:
+            lookups = pickle.load(f)
     anc_by_mp = lookups["anc_by_mp"]
     anc_by_mob = lookups["anc_by_mob"]
+    anc_by_alt_mob = lookups.get("anc_by_alt_mob", {})
     hrp_by_mp = lookups["hrp_by_mp"]
     hrp_by_mob = lookups["hrp_by_mob"]
+    hrp_by_alt_mob = lookups.get("hrp_by_alt_mob", {})
     print(f"  Loaded in < 1s ({len(anc_by_mp)} ANC, {len(hrp_by_mp)} HRP records).")
 else:
-    anc_by_mp, anc_by_mob, hrp_by_mp, hrp_by_mob = {}, {}, {}, {}
+    anc_by_mp, anc_by_mob, anc_by_alt_mob = {}, {}, {}
+    hrp_by_mp, hrp_by_mob, hrp_by_alt_mob = {}, {}, {}
 
 
 # ─────────────────────────────────────────────────────────────
@@ -549,27 +639,28 @@ else:
 def extract_12_anc_visits(anc_row):
     if not anc_row:
         return None
-    raw_lmp = anc_row.get("LMP Date")
-    lmp_dt = None
-    if pd.notna(raw_lmp) and str(raw_lmp).strip() not in ["", "nan", "NaT"]:
-        try:
-            lmp_dt = pd.to_datetime(raw_lmp)
-        except Exception:
-            lmp_dt = None
+    lmp_dt = parse_date_safe(get_col_val(anc_row, "LMP Date"))
+
+    # Resolve the 12 ordered visit columns dynamically so trailing spaces or visit-5 label quirks never break lookups
+    date_cols, bp_cols, hb_cols, fh_cols = [], [], [], []
+    for k in anc_row.keys():
+        base = re.sub(r"\.\d+$", "", str(k)).strip().lower()
+        if base == "anc visit date":
+            date_cols.append(k)
+        elif base == "bp (systolic/diastolic)":
+            bp_cols.append(k)
+        elif base == "hb":
+            hb_cols.append(k)
+        elif base.startswith("fundal height"):
+            fh_cols.append(k)
 
     visits = []
     has_any = False
     for i in range(12):
-        suffix = f".{i}" if i > 0 else ""
-        date_col = f"ANC Visit Date{suffix}"
-        bp_col = f"BP (Systolic/Diastolic){suffix}"
-        hb_col = f"Hb{suffix}"
-        fh_col = f"Fundal Height /Size of the Uterus{suffix}"
-
-        raw_date = anc_row.get(date_col)
-        raw_bp = anc_row.get(bp_col)
-        raw_hb = anc_row.get(hb_col)
-        raw_fh = anc_row.get(fh_col)
+        raw_date = anc_row.get(date_cols[i]) if i < len(date_cols) else None
+        raw_bp = anc_row.get(bp_cols[i]) if i < len(bp_cols) else None
+        raw_hb = anc_row.get(hb_cols[i]) if i < len(hb_cols) else None
+        raw_fh = anc_row.get(fh_cols[i]) if i < len(fh_cols) else None
 
         has_rec = False
         date_str = "Not Recorded"
@@ -579,19 +670,17 @@ def extract_12_anc_visits(anc_row):
         bp_val = "-"
         bp_alert = False
 
-        v_dt = None
-        if pd.notna(raw_date) and str(raw_date).strip() not in ["", "nan", "NaT", "None"]:
-            try:
-                v_dt = pd.to_datetime(raw_date)
-                date_str = v_dt.strftime("%d-%m-%Y")
+        v_dt = parse_date_safe(raw_date)
+        if v_dt is not None:
+            date_str = v_dt.strftime("%d-%m-%Y")
+            has_rec = True
+            has_any = True
+        else:
+            s = clean_val(raw_date, "")
+            if s:
+                date_str = s
                 has_rec = True
                 has_any = True
-            except Exception:
-                s = str(raw_date).strip()
-                if s:
-                    date_str = s
-                    has_rec = True
-                    has_any = True
 
         if has_rec:
             if v_dt is not None and lmp_dt is not None:
@@ -602,24 +691,24 @@ def extract_12_anc_visits(anc_row):
                     ga_str = f"{w}w {d}d"
                 else:
                     ga_str = "Invalid Date"
-            elif pd.notna(raw_fh) and str(raw_fh).strip() not in ["", "nan", "None"]:
-                ga_str = f"{str(raw_fh).strip()}w (Fundal)"
+            elif clean_val(raw_fh, "") != "":
+                ga_str = f"{clean_val(raw_fh)}w (Fundal)"
             else:
                 ga_str = "LMP Missing" if lmp_dt is None else "GA Pending"
 
-            if pd.notna(raw_hb) and str(raw_hb).strip() not in ["", "nan", "None"]:
+            if clean_val(raw_hb, "") != "":
                 try:
                     hb_num = float(re.findall(r"[\d\.]+", str(raw_hb))[0])
                     hb_val = f"{hb_num:.1f}"
                     if hb_num < 7.0:
                         hb_alert = True
                 except Exception:
-                    hb_val = str(raw_hb).strip()
+                    hb_val = clean_val(raw_hb, "Not Done")
             else:
                 hb_val = "Not Done"
 
-            if pd.notna(raw_bp) and str(raw_bp).strip() not in ["", "nan", "None"]:
-                bp_str = str(raw_bp).strip()
+            if clean_val(raw_bp, "") != "":
+                bp_str = clean_val(raw_bp, "Not Done")
                 bp_val = bp_str
                 bp_parts = re.findall(r"\d+", bp_str)
                 if len(bp_parts) >= 2:
@@ -648,45 +737,35 @@ def extract_12_anc_visits(anc_row):
 # ─────────────────────────────────────────────────────────────
 # 3.6 EXTRACT HRP MANAGEMENT & DEMOGRAPHICS
 # ─────────────────────────────────────────────────────────────
-def clean_val(val, default="-"):
-    if pd.isna(val) or val is None:
-        return default
-    s = str(val).strip()
-    if s.lower() in ["", "nan", "none", "null", "nat", "no facility found"]:
-        return default
-    return s
+def get_demo_val(hrp_row, anc_row, *candidates, default="-"):
+    val = clean_val(get_col_val(hrp_row, *candidates), "")
+    if not val and anc_row is not None:
+        val = clean_val(get_col_val(anc_row, *candidates), "")
+    return val if val else default
 
-def format_date_safe(val):
-    if pd.isna(val) or val is None:
-        return "-"
-    s = str(val).strip()
-    if s.lower() in ["", "nan", "none", "nat"]:
-        return "-"
-    try:
-        dt = pd.to_datetime(s)
-        return dt.strftime("%d-%m-%Y")
-    except Exception:
-        return s
+def get_demo_date(hrp_row, anc_row, *candidates):
+    raw = get_col_val(hrp_row, *candidates)
+    fmt = format_date_safe(raw, "-")
+    if fmt == "-" and anc_row is not None:
+        fmt = format_date_safe(get_col_val(anc_row, *candidates), "-")
+    return fmt
 
 def extract_hrp_details(hrp_row, anc_row=None):
-    ref = hrp_row if hrp_row is not None else anc_row
-    
-    # Demographics from ANMOL (HRP or ANC registry)
-    husband = clean_val(ref.get("Husband  Name") or ref.get("Husband Name") if ref else None, "Not Recorded")
-    age_raw = clean_val(ref.get("Age") if ref else None, "-")
-    age = re.sub(r"\.0$", "", age_raw)
-    parity = clean_val(ref.get("Parity") if ref else None, "-")
-    blood_group = clean_val(ref.get("Blood Group Name") if ref else None, "Not Recorded")
-    height = clean_val(ref.get("Height") if ref else None, "-")
-    pw_reg_date = format_date_safe(ref.get("PW Registration Date") if ref else None)
-    lmp_date = format_date_safe(ref.get("LMP Date") if ref else None)
-    edd_date = format_date_safe(ref.get("EDD Date") if ref else None)
+    # Demographics from ANMOL (HRP with ANC fallback)
+    husband = get_demo_val(hrp_row, anc_row, "Husband  Name", "Husband Name", default="Not Recorded")
+    age = get_demo_val(hrp_row, anc_row, "Age", default="-")
+    parity = get_demo_val(hrp_row, anc_row, "Parity", default="-")
+    blood_group = get_demo_val(hrp_row, anc_row, "Blood Group Name", default="Not Recorded")
+    height = get_demo_val(hrp_row, anc_row, "Height", default="-")
+    pw_reg_date = get_demo_date(hrp_row, anc_row, "PW Registration Date")
+    lmp_date = get_demo_date(hrp_row, anc_row, "LMP Date")
+    edd_date = get_demo_date(hrp_row, anc_row, "EDD Date")
 
-    anmol_name = clean_val(ref.get("Name of Pregnant Woman") if ref else None, "")
-    anmol_block = clean_val(ref.get("Health Block Name") if ref else None, "")
-    anmol_sc = clean_val(ref.get("Health Sub Centre Name") if ref else None, "")
-    anmol_vill = clean_val(ref.get("Village Name") if ref else None, "")
-    anmol_fac = clean_val(ref.get("Health Facility Name") if ref else None, "")
+    anmol_name = get_demo_val(hrp_row, anc_row, "Name of Pregnant Woman", default="")
+    anmol_block = get_demo_val(hrp_row, anc_row, "Health Block Name", default="")
+    anmol_sc = get_demo_val(hrp_row, anc_row, "Health Sub Centre Name", default="")
+    anmol_vill = get_demo_val(hrp_row, anc_row, "Village Name", default="")
+    anmol_fac = get_demo_val(hrp_row, anc_row, "Health Facility Name", default="")
 
     # Risk Factors & Management from HRP Linelist
     risk_badges = []
@@ -708,48 +787,48 @@ def extract_hrp_details(hrp_row, anc_row=None):
 
     if hrp_row is not None:
         # 1. PIH / Hypertensive Disorders
-        if str(hrp_row.get("Identified with PIH (Yes/No)", "")).strip().lower() == "yes":
+        if clean_val(get_col_val(hrp_row, "Identified with PIH (Yes/No)"), "").lower() == "yes":
             risk_badges.append("PIH / Hypertensive Disorder")
-            raw_pih = clean_val(hrp_row.get("PIH Management Done (If Yes in PIH) (Methyledopa/Labetalol/Inj. MgSO4/ Nifedipine)"), "None Recorded")
+            raw_pih = clean_val(get_col_val(hrp_row, "PIH Management Done (If Yes in PIH) (Methyledopa/Labetalol/Inj. MgSO4/ Nifedipine)"), "None Recorded")
             if raw_pih != "-": pih_mgmt = raw_pih
 
         # 2. Anemia Status
-        if str(hrp_row.get("If severe anemia (Yes/No)", "")).strip().lower() == "yes":
+        if clean_val(get_col_val(hrp_row, "If severe anemia (Yes/No)"), "").lower() == "yes":
             risk_badges.append("Severe Anemia (Hb < 7 g/dL)")
-        elif str(hrp_row.get("If moderate anemia (Yes/No)", "")).strip().lower() == "yes":
+        elif clean_val(get_col_val(hrp_row, "If moderate anemia (Yes/No)"), "").lower() == "yes":
             risk_badges.append("Moderate Anemia (Hb 7-9.9 g/dL)")
 
         # 3. Sickle Cell Disease
-        scd_val = clean_val(hrp_row.get("Result of sickle cell test (1. Trait 2. Disease  3. Thalassemia 4. Sickle beta Thalassemia 5.Negative 6. Not done)"), "")
+        scd_val = clean_val(get_col_val(hrp_row, "Result of sickle cell test (1. Trait 2. Disease  3. Thalassemia 4. Sickle beta Thalassemia 5.Negative 6. Not done)"), "")
         if any(k in scd_val.lower() for k in ["trait", "disease", "thalassemia", "sickle"]):
             risk_badges.append(f"Sickle Cell: {scd_val}")
 
         # 4. GDM
-        if str(hrp_row.get("GDM Positive", "")).strip().lower() == "yes":
+        if clean_val(get_col_val(hrp_row, "GDM Positive"), "").lower() == "yes":
             risk_badges.append("Gestational Diabetes (GDM Positive)")
 
         # 5. Previous LSCS
-        if str(hrp_row.get("Previous LSCS", "")).strip().lower() == "yes":
+        if clean_val(get_col_val(hrp_row, "Previous LSCS"), "").lower() == "yes":
             risk_badges.append("Previous LSCS")
 
         # 6. Past Illness & Complications
-        if str(hrp_row.get("Past History of Illness (Yes/No)", "")).strip().lower() == "yes":
-            ill = clean_val(hrp_row.get("Past Illness History"), "")
+        if clean_val(get_col_val(hrp_row, "Past History of Illness (Yes/No)"), "").lower() == "yes":
+            ill = clean_val(get_col_val(hrp_row, "Past Illness History"), "")
             risk_badges.append(f"Past Illness: {ill}" if ill else "Past Medical Illness")
 
-        if str(hrp_row.get("Complication in Last Pregnancy (Yes/No)", "")).strip().lower() == "yes":
-            comp = clean_val(hrp_row.get("Last Pregnancy Complications"), "")
+        if clean_val(get_col_val(hrp_row, "Complication in Last Pregnancy (Yes/No)"), "").lower() == "yes":
+            comp = clean_val(get_col_val(hrp_row, "Last Pregnancy Complications"), "")
             risk_badges.append(f"Past Complication: {comp}" if comp else "Past Pregnancy Complication")
 
         # 7. Gestosis Score
-        g_sc = clean_val(hrp_row.get("Gestosis Score"), "")
+        g_sc = clean_val(get_col_val(hrp_row, "Gestosis Score"), "")
         if g_sc and g_sc != "-":
             gestosis_score = g_sc
             risk_badges.append(f"Gestosis Score: {g_sc}")
 
         # 8. Iron Sucrose Doses (1 to 5)
         for i in range(1, 6):
-            d_raw = hrp_row.get(f"Iron sucrose dose {i} (Date)")
+            d_raw = get_col_val(hrp_row, f"Iron sucrose dose {i} (Date)")
             d_fmt = format_date_safe(d_raw)
             if d_fmt != "-":
                 is_doses.append({"dose": i, "date": d_fmt, "given": True})
@@ -758,31 +837,35 @@ def extract_hrp_details(hrp_row, anc_row=None):
                 is_doses.append({"dose": i, "date": "-", "given": False})
 
         # 9. Inj FCM
-        if str(hrp_row.get("Inj FCM given (Yes/No)", "")).strip().lower() == "yes":
+        if clean_val(get_col_val(hrp_row, "Inj FCM given (Yes/No)"), "").lower() == "yes":
             fcm_given = "Yes"
-            fcm_fac = clean_val(hrp_row.get("Facility Name where FCM given"), "-")
+            fcm_fac = clean_val(get_col_val(hrp_row, "Facility Name where FCM given"), "-")
 
         # 10. Blood Transfusions (BT units)
-        bt_raw = clean_val(hrp_row.get("Number of Blood transfusion units (If BT Given Only)"), "0")
-        bt_clean = re.sub(r"\.0$", "", bt_raw)
+        bt_clean = clean_val(get_col_val(hrp_row, "Number of Blood transfusion units (If BT Given Only)"), "0")
         if bt_clean not in ["0", "-"]:
             bt_units = bt_clean
 
         # 11. GDM Management
-        gdm_mgmt = clean_val(hrp_row.get("GDM Mangement"), "No")
-        on_mnt = clean_val(hrp_row.get("On MNT"), "No")
-        on_metformin = clean_val(hrp_row.get("On Metformin"), "No")
-        on_insulin = clean_val(hrp_row.get("On Insulin"), "No")
-        ppbs_val = clean_val(hrp_row.get("PPBS value"), "-")
-        gestosis_managed = clean_val(hrp_row.get("Gestosis Managed"), "No")
+        gdm_mgmt = clean_val(get_col_val(hrp_row, "GDM Mangement", "GDM Management"), "No")
+        on_mnt = clean_val(get_col_val(hrp_row, "On MNT"), "No")
+        on_metformin = clean_val(get_col_val(hrp_row, "On Metformin"), "No")
+        on_insulin = clean_val(get_col_val(hrp_row, "On Insulin"), "No")
+        ppbs_val = clean_val(get_col_val(hrp_row, "PPBS value"), "-")
+        gestosis_managed = clean_val(get_col_val(hrp_row, "Gestosis Managed"), "No")
 
         # 12. USG
         for k in hrp_row.keys():
-            if "usg" in k.lower():
+            if "usg" in str(k).lower():
                 usg_status = clean_val(hrp_row.get(k), "Not Done")
                 break
 
-        tagged_delivery_facility = clean_val(hrp_row.get("Tagged facility for delivery"), "-")
+        tagged_delivery_facility = clean_val(get_col_val(hrp_row, "Tagged facility for delivery"), "-")
+    elif anc_row is not None:
+        for k in anc_row.keys():
+            if "usg" in str(k).lower():
+                usg_status = clean_val(anc_row.get(k), "Not Done")
+                break
 
     return {
         "anmol_patient_name": anmol_name,
@@ -824,9 +907,9 @@ def categorize_clinical(diag_raw):
     # In adverse outcome linelist, all SCD or Sickle cell entries represent crisis/complications
     is_scd = any(k in d for k in ["scd", "sickle", "hbss", "hb-ss", "hb ss", "sickle cell"])
     is_convulsion = "convulsion" in d
-    has_isolated_eclampsia = bool(re.search(r"(?<!pre\s)(?<!pre)eclampsia", d))
+    has_isolated_eclampsia = bool(re.search(r"(?<!pre\s)(?<!pre-)(?<!pre)eclampsia", d))
     is_eclamp = is_convulsion or has_isolated_eclampsia
-    is_preeclamp = "preeclampsia" in d or "pre eclampsia" in d or "pih" in d
+    is_preeclamp = "preeclampsia" in d or "pre eclampsia" in d or "pre-eclampsia" in d or "pih" in d
     is_anemia = "anemia" in d or "anaemia" in d
 
     if is_scd:
@@ -911,18 +994,20 @@ for idx, r in df_adv.iterrows():
     s_lower = sncu_raw.lower()
     is_sncu = any(k in s_lower for k in ["yes", "shift", "lbw", "gasping", "msl"]) or "death in sncu" in b_lower
 
-    # 1. Match against ANC & HRP
-    anc_match = None
-    if mp != "" and mp in anc_by_mp:
-        anc_match = anc_by_mp[mp]
-    elif mob != "" and mob in anc_by_mob:
-        anc_match = anc_by_mob[mob]
+    # 1. Match against ANC & HRP (MPID -> Primary Mobile -> Verified Alternate Mobile)
+    def match_registry(by_mp, by_mob, by_alt_mob):
+        if mp != "" and mp in by_mp:
+            return by_mp[mp]
+        if mob != "" and mob in by_mob:
+            return by_mob[mob]
+        if mob != "" and mob in by_alt_mob:
+            cand = by_alt_mob[mob]
+            if is_name_compatible(name, cand.get("Name of Pregnant Woman", ""), mp, cand.get("MP ID", "")):
+                return cand
+        return None
 
-    hrp_match = None
-    if mp != "" and mp in hrp_by_mp:
-        hrp_match = hrp_by_mp[mp]
-    elif mob != "" and mob in hrp_by_mob:
-        hrp_match = hrp_by_mob[mob]
+    anc_match = match_registry(anc_by_mp, anc_by_mob, anc_by_alt_mob)
+    hrp_match = match_registry(hrp_by_mp, hrp_by_mob, hrp_by_alt_mob)
 
     # Location Triangulation
     assigned_district = "Khargone (West Nimar)"
@@ -946,17 +1031,18 @@ for idx, r in df_adv.iterrows():
     # If registry matched, use verified registry location
     ref_row = hrp_match if hrp_match is not None else anc_match
     if ref_row is not None:
-        reg_blk = str(ref_row.get("Health Block Name", "")).strip()
-        reg_sc = str(ref_row.get("Health Sub Centre Name", "")).strip()
-        reg_vill = str(ref_row.get("Village Name", "")).strip()
+        reg_blk = clean_val(ref_row.get("Health Block Name", ""), "")
+        reg_sc = clean_val(ref_row.get("Health Sub Centre Name", ""), "")
+        reg_vill = clean_val(ref_row.get("Village Name", ""), "")
         
-        if reg_blk and reg_blk.lower() not in ["nan", "none", ""]:
+        if reg_blk:
             assigned_block = reg_blk
             assigned_sc = reg_sc
-            assigned_village = clean_village(reg_vill)
+            cleaned_reg_vill = clean_village(reg_vill)
+            assigned_village = cleaned_reg_vill
             is_khargone = True
             assigned_district = "Khargone (West Nimar)"
-            sub_area = f"{reg_sc} ({clean_village(reg_vill)})"
+            sub_area = f"{reg_sc} ({cleaned_reg_vill})" if cleaned_reg_vill else reg_sc
             match_status = f"Verified via {'HRP' if hrp_match is not None else 'ANC'} Registry"
 
     # If not assigned block yet, check stated fields
@@ -1145,29 +1231,29 @@ for idx, r in df_adv.iterrows():
 
     if hrp_match is not None:
         hrp_cats = []
-        if str(hrp_match.get("Identified with PIH (Yes/No)", "")).strip().lower() == "yes":
+        if clean_val(get_col_val(hrp_match, "Identified with PIH (Yes/No)"), "").lower() == "yes":
             hrp_cats.append("PIH / Hypertensive Disorder")
-            pih_mgmt = str(hrp_match.get("PIH Management Done (If Yes in PIH) (Methyledopa/Labetalol/Inj. MgSO4/ Nifedipine)", "None")).strip()
-        if str(hrp_match.get("If severe anemia (Yes/No)", "")).strip().lower() == "yes":
+            pih_mgmt = clean_val(get_col_val(hrp_match, "PIH Management Done (If Yes in PIH) (Methyledopa/Labetalol/Inj. MgSO4/ Nifedipine)"), "None")
+        if clean_val(get_col_val(hrp_match, "If severe anemia (Yes/No)"), "").lower() == "yes":
             hrp_cats.append("Severe Anemia")
-        elif str(hrp_match.get("If moderate anemia (Yes/No)", "")).strip().lower() == "yes":
+        elif clean_val(get_col_val(hrp_match, "If moderate anemia (Yes/No)"), "").lower() == "yes":
             hrp_cats.append("Moderate Anemia")
         
-        scd_val = str(hrp_match.get("Result of sickle cell test (1. Trait 2. Disease  3. Thalassemia 4. Sickle beta Thalassemia 5.Negative 6. Not done)", "")).strip()
-        if any(k in scd_val.lower() for k in ["trait", "disease", "sickle"]):
+        scd_val = clean_val(get_col_val(hrp_match, "Result of sickle cell test (1. Trait 2. Disease  3. Thalassemia 4. Sickle beta Thalassemia 5.Negative 6. Not done)"), "")
+        if any(k in scd_val.lower() for k in ["trait", "disease", "thalassemia", "sickle"]):
             hrp_cats.append(f"Sickle Cell ({scd_val})")
         
-        if str(hrp_match.get("GDM Positive", "")).strip().lower() == "yes":
+        if clean_val(get_col_val(hrp_match, "GDM Positive"), "").lower() == "yes":
             hrp_cats.append("Gestational Diabetes (GDM)")
-        if str(hrp_match.get("Previous LSCS", "")).strip().lower() == "yes":
+        if clean_val(get_col_val(hrp_match, "Previous LSCS"), "").lower() == "yes":
             hrp_cats.append("Previous LSCS")
         
-        fcm_raw = str(hrp_match.get("Inj FCM given (Yes/No)", "")).strip()
-        if fcm_raw.lower() == "yes": fcm_given = "Yes"
+        if clean_val(get_col_val(hrp_match, "Inj FCM given (Yes/No)"), "").lower() == "yes":
+            fcm_given = "Yes"
 
-        bt_raw = str(hrp_match.get("Number of Blood transfusion units (If BT Given Only)", "0")).strip()
-        if bt_raw and bt_raw.lower() not in ["nan", "none", "0.0", ""]:
-            bt_units = bt_raw.replace(".0", "")
+        bt_clean = clean_val(get_col_val(hrp_match, "Number of Blood transfusion units (If BT Given Only)"), "0")
+        if bt_clean not in ["0", "-"]:
+            bt_units = bt_clean
 
         hrp_flagged_cat = "; ".join(hrp_cats) if hrp_cats else "Flagged High Risk on Portal"
 
@@ -1182,12 +1268,9 @@ for idx, r in df_adv.iterrows():
     anc_lmp = ""
     if anc_match is not None:
         anc_records = extract_12_anc_visits(anc_match)
-        raw_lmp = anc_match.get("LMP Date")
-        if pd.notna(raw_lmp) and str(raw_lmp).strip() not in ["", "nan", "NaT"]:
-            try:
-                anc_lmp = pd.to_datetime(raw_lmp).strftime("%d-%m-%Y")
-            except Exception:
-                anc_lmp = str(raw_lmp).strip()
+        fmt_lmp = format_date_safe(get_col_val(anc_match, "LMP Date"), "")
+        if fmt_lmp:
+            anc_lmp = fmt_lmp
 
     # Extract Full ANMOL Demographics & HRP Management Details
     hrp_details = extract_hrp_details(hrp_match, anc_match)
@@ -1353,36 +1436,46 @@ if os.path.exists(excel_script):
 else:
     print("WARNING: generate_styled_excel.py not found.")
 
-# 4. Auto-Push to GitHub
-print("\n" + "-" * 60)
-print("  PUSHING UPDATED PROJECT FILES TO GITHUB")
-print("-" * 60)
-try:
-    today_str = time.strftime("%d-%m-%Y")
-    # Stage modified files
-    subprocess.run(["git", "add", "."], cwd=BASE, check=True)
-    
-    # Check if there are changes to commit
-    status_proc = subprocess.run(["git", "status", "--porcelain"], cwd=BASE, capture_output=True, text=True, check=True)
-    if status_proc.stdout.strip():
-        commit_msg = f"Auto-update adverse outcome dashboard data: {today_str} ({len(df_enriched)} cases)"
-        subprocess.run(["git", "commit", "-m", commit_msg], cwd=BASE, check=True)
-        print(f"  Committed changes: '{commit_msg}'")
+# 4. Auto-Push to GitHub (skip with --no-push)
+if "--no-push" in sys.argv:
+    print("\n" + "-" * 60)
+    print("  SKIPPING GITHUB PUSH (--no-push flag set)")
+    print("-" * 60)
+else:
+    print("\n" + "-" * 60)
+    print("  PUSHING UPDATED PROJECT FILES TO GITHUB")
+    print("-" * 60)
+    try:
+        today_str = time.strftime("%d-%m-%Y")
+        # Stage all tracked/untracked changes
+        subprocess.run(["git", "add", "-A"], cwd=BASE, check=True)
         
-        push_proc = subprocess.run(["git", "push", "origin", "main"], cwd=BASE, capture_output=True, text=True)
-        if push_proc.returncode == 0:
-            print("  Successfully pushed updated project files to GitHub (origin/main)!")
+        # Check if there are changes to commit
+        status_proc = subprocess.run(["git", "status", "--porcelain"], cwd=BASE, capture_output=True, text=True, check=True)
+        if status_proc.stdout.strip():
+            commit_msg = f"Auto-update adverse outcome dashboard data: {today_str} ({len(df_enriched)} cases)"
+            subprocess.run(["git", "commit", "-m", commit_msg], cwd=BASE, check=True)
+            print(f"  Committed changes: '{commit_msg}'")
         else:
-            # Try plain git push if upstream is set
-            push_proc2 = subprocess.run(["git", "push"], cwd=BASE, capture_output=True, text=True)
-            if push_proc2.returncode == 0:
-                print("  Successfully pushed updated project files to GitHub!")
+            print("  Git working tree clean. Checking for unpushed commits...")
+
+        # Push whenever there are commits ahead of origin/main or changes were committed
+        ahead_proc = subprocess.run(["git", "rev-list", "--count", "origin/main..HEAD"], cwd=BASE, capture_output=True, text=True)
+        ahead_count = int(ahead_proc.stdout.strip()) if ahead_proc.returncode == 0 and ahead_proc.stdout.strip().isdigit() else 1
+        if ahead_count > 0:
+            push_proc = subprocess.run(["git", "push", "origin", "main"], cwd=BASE, capture_output=True, text=True)
+            if push_proc.returncode == 0:
+                print(f"  Successfully pushed {ahead_count} commit(s) to GitHub (origin/main)!")
             else:
-                print(f"  WARNING: Git push failed:\n{push_proc.stderr or push_proc.stdout or push_proc2.stderr}")
-    else:
-        print("  Git working tree clean. No changes to commit/push.")
-except Exception as e:
-    print(f"  WARNING: Auto git push encountered an error: {e}")
+                push_proc2 = subprocess.run(["git", "push"], cwd=BASE, capture_output=True, text=True)
+                if push_proc2.returncode == 0:
+                    print("  Successfully pushed updated project files to GitHub!")
+                else:
+                    print(f"  WARNING: Git push failed:\n{push_proc.stderr or push_proc.stdout or push_proc2.stderr}")
+        else:
+            print("  Already up-to-date with origin/main. Nothing to push.")
+    except Exception as e:
+        print(f"  WARNING: Auto git push encountered an error: {e}")
 
 print("=" * 60)
 print(f"  DASHBOARD GENERATION COMPLETE! Total Cases: {len(df_enriched)}")
